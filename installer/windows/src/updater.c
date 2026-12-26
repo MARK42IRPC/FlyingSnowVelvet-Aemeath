@@ -25,6 +25,8 @@
 #define FSV_UPDATE_PARENT_WAIT_MS 45000
 #define FSV_UPDATE_BUFFER_SIZE (1024U * 1024U)
 #define FSV_UPDATE_BACKUP_MARKER L".fsv-updater-backup"
+#define FSV_UPDATE_STAGING_MARKER L".fsv-updater-staging"
+#define FSV_UPDATE_STAGING_PREFIX L"FSVUpdate-"
 
 static const char FSV_PAYLOAD_MAGIC[] = "FSV-OFFLINE-PAYLOAD-2";
 
@@ -195,11 +197,13 @@ static BOOL parse_sha256(const wchar_t *text, BYTE output[32]) {
     return TRUE;
 }
 
-static BOOL parse_options(PWSTR command_line, UpdateOptions *options) {
+static BOOL parse_options(UpdateOptions *options) {
     int argc = 0;
     int index;
     BOOL update_mode = FALSE;
-    wchar_t **argv = CommandLineToArgvW(command_line != NULL ? command_line : GetCommandLineW(), &argc);
+    /* argv[0] must be the executable. wWinMain's argument tail starts with
+       --update-mode, which the loop below would otherwise skip. */
+    wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv == NULL) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -452,7 +456,7 @@ static void cleanup_orphan_backups(const wchar_t *install_root) {
         }
         *separator = L'\0';
     }
-    if (!join_path(parent, L"*.fsv-previous-*", pattern, ARRAYSIZE(pattern))) {
+    if (FAILED(StringCchPrintfW(pattern, ARRAYSIZE(pattern), L"%ls.fsv-previous-*", install_root))) {
         return;
     }
     handle = FindFirstFileW(pattern, &data);
@@ -624,18 +628,28 @@ static BOOL marker_ready(const wchar_t *root) {
 
 static BOOL make_staging_directory(const wchar_t *install_root, wchar_t *output, size_t capacity) {
     wchar_t volume[FSV_UPDATE_PATH_CAPACITY];
+    wchar_t marker[FSV_UPDATE_PATH_CAPACITY];
     DWORD attempt;
     if (!GetVolumePathNameW(install_root, volume, ARRAYSIZE(volume))) {
         return FALSE;
     }
     for (attempt = 0; attempt < 32; ++attempt) {
-        if (FAILED(StringCchPrintfW(output, capacity, L"%lsFSV-%lu-%lu-%lu",
+        if (FAILED(StringCchPrintfW(output, capacity, L"%ls" FSV_UPDATE_STAGING_PREFIX L"%lu-%lu-%lu",
                                     volume, GetCurrentProcessId(), GetCurrentThreadId(),
-                                    GetTickCount() + attempt))) {
+                                    GetTickCount() + attempt)) ||
+            !join_path(output, FSV_UPDATE_STAGING_MARKER, marker, ARRAYSIZE(marker))) {
             SetLastError(ERROR_BUFFER_OVERFLOW);
             return FALSE;
         }
         if (CreateDirectoryW(output, NULL)) {
+            HANDLE file = CreateFileW(marker, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_HIDDEN, NULL);
+            if (file == INVALID_HANDLE_VALUE) {
+                DWORD error = GetLastError();
+                RemoveDirectoryW(output);
+                SetLastError(error);
+                return FALSE;
+            }
+            CloseHandle(file);
             return TRUE;
         }
         if (GetLastError() != ERROR_ALREADY_EXISTS) {
@@ -652,7 +666,7 @@ static void cleanup_orphan_staging(const wchar_t *install_root) {
     WIN32_FIND_DATAW data;
     HANDLE handle;
     if (!GetVolumePathNameW(install_root, volume, ARRAYSIZE(volume)) ||
-        !join_path(volume, L"FSV-*", pattern, ARRAYSIZE(pattern))) {
+        !join_path(volume, FSV_UPDATE_STAGING_PREFIX L"*", pattern, ARRAYSIZE(pattern))) {
         return;
     }
     handle = FindFirstFileW(pattern, &data);
@@ -661,6 +675,8 @@ static void cleanup_orphan_staging(const wchar_t *install_root) {
     }
     do {
         wchar_t candidate[FSV_UPDATE_PATH_CAPACITY];
+        wchar_t marker[FSV_UPDATE_PATH_CAPACITY];
+        const wchar_t *pid = data.cFileName + ARRAYSIZE(FSV_UPDATE_STAGING_PREFIX) - 1;
         wchar_t *end = NULL;
         unsigned long owner;
         HANDLE live;
@@ -668,9 +684,11 @@ static void cleanup_orphan_staging(const wchar_t *install_root) {
             (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
             continue;
         }
-        owner = wcstoul(data.cFileName + 4, &end, 10);
-        if (end == data.cFileName + 4 || end == NULL || *end != L'-' ||
-            owner == 0 || owner == GetCurrentProcessId()) {
+        owner = wcstoul(pid, &end, 10);
+        if (end == pid || *end != L'-' || owner == 0 || owner == GetCurrentProcessId() ||
+            !join_path(volume, data.cFileName, candidate, ARRAYSIZE(candidate)) ||
+            !join_path(candidate, FSV_UPDATE_STAGING_MARKER, marker, ARRAYSIZE(marker)) ||
+            !is_regular_file(marker)) {
             continue;
         }
         live = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)owner);
@@ -678,7 +696,7 @@ static void cleanup_orphan_staging(const wchar_t *install_root) {
             CloseHandle(live);
             continue;
         }
-        if (join_path(volume, data.cFileName, candidate, ARRAYSIZE(candidate))) {
+        if (GetLastError() == ERROR_INVALID_PARAMETER) {
             delete_tree(candidate);
         }
     } while (FindNextFileW(handle, &data));
@@ -694,7 +712,13 @@ static BOOL preserve_user_data(const wchar_t *install_root, const wchar_t *stagi
         return FALSE;
     }
     if (!is_directory(source)) {
-        return TRUE;
+        DWORD error;
+        if (GetFileAttributesW(source) != INVALID_FILE_ATTRIBUTES) {
+            SetLastError(ERROR_DIRECTORY);
+            return FALSE;
+        }
+        error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
     }
     if (!ensure_parent_directory(destination)) {
         return FALSE;
@@ -868,9 +892,10 @@ static BOOL launch_installed_app(const wchar_t *install_root) {
     return TRUE;
 }
 
-static int run_update(PWSTR command_line) {
+static int run_update(void) {
     UpdateOptions options;
     wchar_t staging[FSV_UPDATE_PATH_CAPACITY];
+    wchar_t staging_marker[FSV_UPDATE_PATH_CAPACITY];
     wchar_t module[FSV_UPDATE_PATH_CAPACITY];
     wchar_t *separator;
     BOOL staging_created = FALSE;
@@ -878,7 +903,7 @@ static int run_update(PWSTR command_line) {
     BOOL switched = FALSE;
     DWORD error = ERROR_INSTALL_FAILURE;
 
-    if (!parse_options(command_line, &options)) {
+    if (!parse_options(&options)) {
         fsv_notice_error(NULL, L"飞行雪绒更新失败", L"更新器启动参数无效。");
         return 1;
     }
@@ -939,7 +964,11 @@ static int run_update(PWSTR command_line) {
         error = ERROR_BAD_FORMAT;
         goto failure;
     }
-    if (!preserve_user_data(options.install_root, staging, &user_moved)) {
+    /* From here on staging may contain the user's only copy of resc/user.
+       Never reclaim it as an abandoned extraction, even after a crash. */
+    if (!join_path(staging, FSV_UPDATE_STAGING_MARKER, staging_marker, ARRAYSIZE(staging_marker)) ||
+        !DeleteFileW(staging_marker) ||
+        !preserve_user_data(options.install_root, staging, &user_moved)) {
         error = GetLastError();
         goto failure;
     }
@@ -988,6 +1017,7 @@ failure:
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line, int show) {
     (void)instance;
     (void)previous;
+    (void)command_line;
     (void)show;
-    return run_update(command_line);
+    return run_update();
 }

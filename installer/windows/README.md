@@ -63,17 +63,24 @@
 文件，不再生成 `启动程序.bat` 或 ASCII 别名；快捷方式、开机启动和应用内重启都直接复用
 启动 exe。
 
-应用内资源更新会先把下载好的资源 ZIP、`FSVUpdater.exe` 和待写状态复制到
+应用从 `<安装根>\app` 定位上一级安装标记。资源更新会先把下载好的资源 ZIP、`FSVUpdater.exe` 和待写状态复制到
 `%TEMP%\FlyingSnowVelvet\updates\<uuid>`，再用 `runas` 启动独立更新器并退出桌宠。
 更新器清单是 `requireAdministrator`：安装目录默认在 `Program Files`，重命名整个安装根
 需要管理员令牌。更新器先等待 `--update-parent` 退出，再对镜像路径位于安装根内的进程
 发 `WM_CLOSE`，宽限期结束仍在的进程用 `TerminateProcess` 收掉；随后校验 ZIP 的
-SHA-256、解压到同卷 `FSV-<pid>-<tid>-<tick>` 暂存目录、校验安装标记，再执行
+SHA-256、解压到同卷 `FSVUpdate-<pid>-<tid>-<tick>` 暂存目录、校验安装标记，再执行
 `target -> backup`、`staging -> target` 的两次同卷重命名。旧安装的 `app\resc\user`
 先移到暂存目录（资源包自带默认文件时按旧文件优先合并），失败先回滚用户数据再清理暂存；
 切换成功后写回 `app\resc\user\update_state.json`，并启动新 `app\启动飞行雪绒.exe`。
 更新器自身从临时工作目录运行并切换 CWD，绝不把安装根当作当前目录。交接目录在下次启动
 时清理；仍被运行中的更新器占用的工作区会跳过。
+
+独立更新器用 `CommandLineToArgvW(GetCommandLineW(), ...)` 解析完整命令行，首个选项是
+`--update-mode update`。切换成功后删除旧安装备份，新包不再包含的程序文件随之清除。
+重试清理备份时只匹配当前安装路径且带 `.fsv-updater-backup` 的目录。更新器只回收带
+`.fsv-updater-staging` 标记、所属进程已不存在的解压目录。迁移用户数据前先撤销该标记，
+避免下次更新清掉回滚失败时留下的用户数据。旧客户端逐文件覆盖后的启动修复见
+[`doc/维护手册.md` 第 2 节](../../doc/维护手册.md)。
 
 `app\卸载飞行雪绒.exe` 与安装器共用同一套工作台亮色令牌、品牌头和鸿蒙内嵌字体，
 中部提供两个自绘复选框：“删除语音包”（`C:\AemeathDeskPet\voice`、`models\vosk`

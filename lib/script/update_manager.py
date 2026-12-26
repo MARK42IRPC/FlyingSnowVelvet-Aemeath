@@ -362,6 +362,7 @@ class UpdateManager(_UpdateBase):
         download_path = staging_dir / download_name
         partial_path = download_path.with_suffix(download_path.suffix + ".part")
         notes: list[str] = []
+        resource_handoff = False
         try:
             # 下载时顺手算出 SHA-256：清单里的哈希就是这份文件唯一要核对的校验值，
             # 不再在下载结束后把几百兆重新读一遍（那正是“校验更新包”卡住的原因）。
@@ -398,6 +399,7 @@ class UpdateManager(_UpdateBase):
                         archive_sha256=release.archive_sha256,
                     )
                     launch_update_handoff(command)
+                    resource_handoff = True
                     self._info("独立更新器已启动，等待桌宠退出后完成替换")
                 else:
                     released = release_install_directory_locks(
@@ -475,7 +477,7 @@ class UpdateManager(_UpdateBase):
             release.revision,
             release.source,
         )
-        resource_handoff = release.kind == "resources" and can_hand_off_to_updater(_PROJECT_ROOT)
+        # 旧版就地覆盖也可能刚装入 FSVUpdater.exe，只有真正交接后才要求桌宠退出。
         reason = (
             "update_handoff"
             if resource_handoff

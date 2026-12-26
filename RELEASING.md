@@ -15,8 +15,7 @@
 
 发布目标固定为 Hugging Face `Mark42IRP/Aemeath_onnx_GSV_model` 和 ModelScope
 `Mark42IRPC/GSV_onnx_Aemeath_Pack`。两个仓库的 `updates/latest.json` 必须指向同一版本、
-同一 revision 和同一 ZIP SHA-256；更新器只接受清单指定的单文件安装器 ZIP，不接受模型仓库的
-源码归档或其它 ZIP。
+同一 revision 和同一 ZIP SHA-256。更新器只接受清单指定的资源 ZIP 或单文件安装器 ZIP。
 
 在线安装器本身与版本无关：`dist/FlyingSnowVelvet-Online-Installer.exe` 只内嵌发布槽地址，
 安装时读取 `updates/latest.json` 并下载 `asset_path` 指定的资源 ZIP。发新版本时只需发布
@@ -128,7 +127,7 @@ payload；`build_offline_installer.py` 再把内置归档按 4 路固态 LZMA2 �
 4. 完成后显示“安装完成”，只有用户点击“退出安装并启动飞行雪绒”才启动程序。
 5. 启动器只使用 payload 内 Python/Node，并清理 `PYTHONPATH`、`PYTHONHOME`、
    `NODE_PATH`、外部 Qt/OpenSSL 等环境覆盖。
-   package 内只保留 `启动飞行雪绒.exe` 与 `卸载飞行雪绒.exe`，不生成
+   package 内应有 `启动飞行雪绒.exe`、`卸载飞行雪绒.exe` 和 `FSVUpdater.exe`，不生成
    `启动程序.bat`；快捷方式与开机启动直接指向启动 exe。
 6. `app/卸载飞行雪绒.exe` 使用与安装器一致的工作台界面，提供“删除语音包”和
    “删除用户数据”两个默认不勾选的复选框（均带小字说明）。勾选/取消勾选时只出现
@@ -138,9 +137,10 @@ payload；`build_offline_installer.py` 再把内置归档按 4 路固态 LZMA2 �
    粉色删除，条内居中显示百分比或“已完成”）和“已删除 N / M 个文件 · X / Y”统计行。
    可选清理有前缀护栏，永不删除安装目录及其祖先。
 
-更新流程下载同一个离线安装器 EXE，校验尾记录后传入现有安装目录；桌宠退出后由
-安装器完成目录切换并写回 `app/resc/user/update_state.json`。更新器不执行 ZIP 覆盖
-安装 helper。
+7. 验收安装版资源更新时，在旧程序树放入过期测试文件，在 `app/resc/user` 放入测试设置。
+   从 `app` 发起更新，确认独立更新器接管并重启，旧文件消失、设置保留、
+   `app/resc/user/update_state.json` 已写回。另用 pre6V2 逐文件覆盖升级，确认首次启动后
+   包内 Python 加载新版 `tokenizers.pyd`，可访问 `tokenizers.decoders.DecodeStream`。
 
 ## 发布前命令
 

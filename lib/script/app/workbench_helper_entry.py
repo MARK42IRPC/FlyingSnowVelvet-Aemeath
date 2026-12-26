@@ -37,6 +37,24 @@ def run_workbench_helper(initial_page: str = "overview") -> int:
         return 1
 
 
+def _run_helper_event_loop(app) -> int:
+    """交接更新后退出独立控制面板，避免更新器一直等待当前进程。"""
+    from lib.core.event.center import EventType, get_event_center
+
+    # helper 的事件中心只在本进程内分发，没有主程序的 ApplicationState。
+    center = get_event_center()
+
+    def on_quit(event):
+        if not event.data.get("restart"):
+            app.exit(int(event.data.get("exit_code", 0)))
+
+    center.subscribe(EventType.APP_QUIT, on_quit)
+    try:
+        return int(app.exec_())
+    finally:
+        center.unsubscribe(EventType.APP_QUIT, on_quit)
+
+
 def _run_workbench_helper(initial_page: str = "overview") -> int:
     from PyQt5.QtGui import QIcon
     from PyQt5.QtCore import QTimer
@@ -126,7 +144,7 @@ def _run_workbench_helper(initial_page: str = "overview") -> int:
     else:
         window.show_page(page_id)
     try:
-        return int(app.exec_())
+        return _run_helper_event_loop(app)
     finally:
         request_timer.stop()
         approval_controller.cleanup()

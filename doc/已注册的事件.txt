@@ -47,9 +47,9 @@
   直播总开关、点歌子开关、房间号与连接状态的唯一运行时事实源；托盘与主程序只读该事件同步 UI。
 
 [APP_QUIT]
-- lib/core/event/app_handler.py -> self._on_app_quit
 - lib/script/main.py -> self._on_app_quit
-  发布方: lib/core/pet_window.py
+- lib/script/app/workbench_helper_entry.py -> on_quit [has unsubscribe，仅独立控制面板的非重启请求]
+  发布方: lib/core/pet_window.py、lib/script/ui/update_dialog.py 等
 
 [AUTOSTART_STATUS_CHANGE]
 - lib/script/ui/ai_settings_panel.py -> self._on_autostart_status_change [has unsubscribe]
@@ -542,6 +542,7 @@
 
 [APP_QUIT]
 - lib/core/pet_window.py
+- lib/script/ui/update_dialog.py
 
 [AUTOSTART_STATUS_CHANGE]
 - lib/script/ui/tray_icon.py

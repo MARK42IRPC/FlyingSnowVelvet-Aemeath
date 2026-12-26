@@ -8,6 +8,7 @@ import json
 import lzma
 import os
 import shutil
+import stat
 import subprocess
 import struct
 import tempfile
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from config.user_storage_paths import get_user_state_dir
+from lib.core.logger import get_logger
 from lib.script.app.restart import (
     _detached_kwargs,
 )
@@ -38,6 +40,7 @@ OFFLINE_INSTALLER_TRAILER_SIZE = struct.calcsize(OFFLINE_INSTALLER_TRAILER_FORMA
 # 归档和旧的普通 Deflate ZIP：在线资源包先继续发布 Deflate 版本作为切换缓冲，
 # 等所有在用客户端都能读分片后再由构建脚本改用分片布局。
 RESOURCE_ARCHIVE_MARKER = ".fsv-install-root"
+UPDATER_EXE_NAME = "FSVUpdater.exe"
 RESOURCE_SHARD_INDEX_NAME = ".fsv-shard-index.bin"
 RESOURCE_SHARD_NAME_PREFIX = ".fsv-shard-"
 RESOURCE_SHARD_NAME_SUFFIX = ".fsvlzma"
@@ -308,6 +311,8 @@ def install_resource_bundle(
             raise ValueError("资源包缺少安装标记")
         report("正在覆盖安装文件…")
         locked = _overlay_staging(staging, target_root)
+        if not locked:
+            _cleanup_legacy_tokenizers(target_root, staging=staging)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
@@ -337,6 +342,89 @@ def _file_digest(path: Path) -> str | None:
     return digest.hexdigest()
 
 
+# pre3 到 pre6V2 的资源包没有随安装保留文件清单。只认这些版本实际发布过的
+# 文件，避免把用户自己装的扩展或未来重新使用相同文件名的版本当成残留。
+_BUNDLED_SITE = Path("runtime/python311/Lib/site-packages")
+_TOKENIZERS_PACKAGE = _BUNDLED_SITE / "tokenizers"
+_OLD_TOKENIZERS_EXTENSION = Path("tokenizers/tokenizers.cp311-win_amd64.pyd")
+_OLD_TOKENIZERS_INFO = Path("tokenizers-0.15.0.dist-info")
+_OLD_TOKENIZERS_FILES = {
+    _OLD_TOKENIZERS_EXTENSION: "3fb63822d703eab7bbd647ce8c7ce453e2e728e2f99a2b01b82dfb53260cfc28",
+    _OLD_TOKENIZERS_INFO / "METADATA": "493fde92eb4bf9285ebc5a5120fa95b03d9f33930ff15adcb91ce473601900f9",
+    _OLD_TOKENIZERS_INFO / "WHEEL": "f9c0885ea91d6a49aa7ce3d8fce23f7adda0dbd32d33192c47465be477b4d12b",
+    _OLD_TOKENIZERS_INFO / "REQUESTED": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+}
+
+
+def _plain_install_path(root: Path, relative: Path) -> bool:
+    """只允许安装根内的普通文件和目录，逐级拒绝符号链接和 Windows 联接。"""
+    path = root
+    for part in relative.parts:
+        path /= part
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return False
+        if (
+            not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            return False
+    return True
+
+
+def _has_install_marker(root: Path) -> bool:
+    try:
+        return (
+            _plain_install_path(root, Path(RESOURCE_ARCHIVE_MARKER))
+            and (root / RESOURCE_ARCHIVE_MARKER).read_bytes() == OFFLINE_INSTALLER_MAGIC + b"\n"
+        )
+    except OSError:
+        return False
+
+
+def _cleanup_legacy_tokenizers(root: Path, *, staging: Path | None = None) -> None:
+    """旧更新器逐文件覆盖后，CPython 会优先加载遗留的 cp311 扩展。"""
+    site = root / _BUNDLED_SITE
+    new_extension = Path("tokenizers/tokenizers.pyd")
+    decoders = Path("tokenizers/decoders/__init__.py")
+    try:
+        if not _has_install_marker(root):
+            return
+        if not any(
+            _plain_install_path(root, _BUNDLED_SITE / item)
+            for item in (_OLD_TOKENIZERS_EXTENSION, _OLD_TOKENIZERS_INFO)
+        ):
+            return
+        incoming = staging / _BUNDLED_SITE if staging is not None else None
+        if incoming is not None and (
+            not (incoming / new_extension).is_file()
+            or not (incoming / decoders).is_file()
+            or (incoming / _OLD_TOKENIZERS_EXTENSION).exists()
+        ):
+            return
+        if not all(_plain_install_path(root, _BUNDLED_SITE / item) for item in (new_extension, decoders)):
+            return
+        # 旧版单独安装或升级未完成时，不移除当前仍在用的扩展。
+        if not (site / new_extension).is_file() or not (site / new_extension).stat().st_size:
+            return
+        if b"decoders.DecodeStream" not in (site / decoders).read_bytes():
+            return
+        for item, digest in _OLD_TOKENIZERS_FILES.items():
+            path = site / item
+            if incoming is not None and (incoming / item).exists():
+                continue
+            if _plain_install_path(root, _BUNDLED_SITE / item) and _file_digest(path) == digest:
+                path.unlink()
+                get_logger(__name__).info("已清理旧版运行库文件 %s", item)
+        if _plain_install_path(root, _BUNDLED_SITE / _OLD_TOKENIZERS_INFO):
+            directory = site / _OLD_TOKENIZERS_INFO
+            if not any(directory.iterdir()):
+                directory.rmdir()
+    except OSError as exc:
+        get_logger(__name__).warning("旧版 tokenizers 清理未完成，下次启动重试：%s", exc)
+
+
 def _same_content(
     source: Path, destination: Path, size: int | None = None, *, strict: bool = False
 ) -> bool:
@@ -347,9 +435,8 @@ def _same_content(
     「覆盖 17k 个文件」变成「读 2 x 733 MiB」，在装有实时防护的机器上实测慢一个数量级，
     而它并不能多证明什么。大小一致即认为无需替换，所以绝大多数文件连打开都不需要。
 
-    ``strict=True`` 用于「判同即丢弃备份」的场景（``apply_pending_overlay``）：那里
-    大小相同但内容不同是真会发生的事（例如同尺寸的配置/二进制），只看大小就会把待补装
-    的副本删掉、更新彻底丢失，所以必须比对真实字节。
+    ``strict=True`` 用于补装和决定清理行为的关键文件。大小相同但内容不同的
+    配置或二进制不能跳过，否则可能丢失待补装的副本或保留旧的更新器。
     """
     try:
         if not destination.is_file():
@@ -426,8 +513,8 @@ def _overlay_staging(
 
     逐文件替换而不是整目录 ``copytree``，是为了让一个被占用的文件只跳过它自己，
     目录里其它文件照常更新。目录本身也走同一套重试，空的目录结构因此不会丢。
-    与安装目录里同名同大小的文件直接跳过：既省掉一次全量写入，也不会去撞别人
-    已经打开的文件句柄（判同口径见 ``_same_content``）。
+    通常跳过同名同大小的文件。更新器与 tokenizers 决定后续替换和旧文件清理是否
+    可用，即便大小没变也要确认内容，避免留下旧二进制。
     """
     actions: list[tuple[Path | None, Path]] = []
     for source in sorted(staging.iterdir()):
@@ -440,11 +527,16 @@ def _overlay_staging(
             continue
         actions.append((None, destination))
         for item in sorted(source.rglob("*")):
-            relative = item.relative_to(source)
+            relative = item.relative_to(staging)
             if item.is_dir():
-                actions.append((None, destination / relative))
-            elif not _same_content(item, destination / relative):
-                actions.append((item, destination / relative))
+                actions.append((None, target_root / relative))
+            else:
+                strict = (
+                    relative == Path("app") / UPDATER_EXE_NAME
+                    or relative.is_relative_to(_TOKENIZERS_PACKAGE)
+                )
+                if not _same_content(item, target_root / relative, strict=strict):
+                    actions.append((item, target_root / relative))
     return _overlay_actions(actions)
 
 
@@ -627,7 +719,7 @@ def _installation_root(project_root: Path) -> Path:
     if (root / "runtime" / "python311").is_dir():
         return root
     parent = root.parent
-    if (parent / "runtime" / "python311").is_dir() and (parent / "app").is_dir():
+    if root.name.casefold() == "app" and (parent / "runtime" / "python311").is_dir():
         return parent
     return root
 
@@ -783,19 +875,21 @@ def apply_pending_overlay(install_root: Path | None = None) -> tuple[str, ...]:
     必须在桌宠加载这些模块之前运行（见 ``lib/core/qt_desktop_pet.py`` 的启动钩子），
     这样被换掉的模块与它依赖的 DLL 才会同时是最新的一份。
     """
+    root = _installation_root(install_root or _PROJECT_ROOT)
     manifest_path = pending_overlay_root() / PENDING_OVERLAY_MANIFEST_NAME
+    applied = _apply_pending_files(root, manifest_path) if manifest_path.is_file() else ()
+    # 执行覆盖的是旧客户端。即使没有待补装文件，新版本首次运行时也要检查遗留扩展。
     if not manifest_path.is_file():
-        return ()
+        _cleanup_legacy_tokenizers(root)
+    return applied
+
+
+def _apply_pending_files(root: Path, manifest_path: Path) -> tuple[str, ...]:
     manifest = _load_pending_overlay(manifest_path)
     entries = manifest.get("files") or {}
     if not entries:
         _write_pending_overlay({"files": {}})
         return ()
-    root = (
-        Path(install_root).resolve()
-        if install_root is not None
-        else _installation_root(_PROJECT_ROOT)
-    )
     if manifest.get("install_root") and canonical_path(
         manifest["install_root"]
     ) != canonical_path(root):
@@ -899,7 +993,6 @@ def launch_update_installer(
 
 # 独立更新器随 payload 发布在 <install>/app 下，但更新时必须先从安装目录复制出去：
 # 它要切换（重命名）整个安装目录，自己若仍在安装目录里运行，目录就会被自己锁住。
-UPDATER_EXE_NAME = "FSVUpdater.exe"
 UPDATER_WORKSPACE_NAME = "updates"
 
 
@@ -940,11 +1033,7 @@ def cleanup_update_workspaces(*, keep: Path | None = None) -> None:
 
 def updater_executable(install_root: Path | None = None) -> Path:
     """返回当前安装的独立更新器路径（未安装时为不存在路径）。"""
-    root = (
-        Path(install_root).resolve()
-        if install_root is not None
-        else _installation_root(_PROJECT_ROOT)
-    )
+    root = _installation_root(install_root or _PROJECT_ROOT)
     return root / "app" / UPDATER_EXE_NAME
 
 
@@ -954,14 +1043,9 @@ def can_hand_off_to_updater(install_root: Path | None = None) -> bool:
     源码工作区既没有 ``.fsv-install-root`` 也没有 `FSVUpdater.exe`，调用方此时应回退到
     旧的就地覆盖流程，而不是让用户以为更新已经开始。
     """
-    root = (
-        Path(install_root).resolve()
-        if install_root is not None
-        else _installation_root(_PROJECT_ROOT)
-    )
-    return (root / RESOURCE_ARCHIVE_MARKER).is_file() and (
-        root / "app" / UPDATER_EXE_NAME
-    ).is_file()
+    # UpdateManager 传来的是 <安装根>/app，标记与 runtime 都在它的上一级。
+    root = _installation_root(install_root or _PROJECT_ROOT)
+    return _has_install_marker(root) and (root / "app" / UPDATER_EXE_NAME).is_file()
 
 
 def prepare_update_handoff(
@@ -985,12 +1069,8 @@ def prepare_update_handoff(
     bundle = Path(bundle_path).resolve()
     if not bundle.is_file():
         raise ValueError("资源包不存在，请重新下载。")
-    root = (
-        Path(install_root).resolve()
-        if install_root is not None
-        else _installation_root(Path(project_root))
-    )
-    if not (root / RESOURCE_ARCHIVE_MARKER).is_file():
+    root = _installation_root(install_root or project_root)
+    if not _has_install_marker(root):
         raise ValueError("当前目录不是安装版，无法使用独立更新器。")
     source_updater = root / "app" / UPDATER_EXE_NAME
     if not source_updater.is_file():
@@ -1004,7 +1084,8 @@ def prepare_update_handoff(
     except ValueError as exc:
         raise ValueError("更新状态文件必须位于安装目录内") from exc
 
-    cleanup_update_workspaces()
+    # 下载和交接共享同一个 updates 目录，复制完成前必须保留本次下载。
+    cleanup_update_workspaces(keep=bundle.parent)
     workspace = _updater_workspace_root() / uuid.uuid4().hex
     workspace.mkdir(parents=True, exist_ok=False)
     resource_copy = workspace / "Resources.zip"
