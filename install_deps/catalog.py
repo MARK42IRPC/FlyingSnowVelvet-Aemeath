@@ -89,6 +89,8 @@ GET_PIP_URLS = (
     "https://bootstrap.pypa.io/get-pip.py",
 )
 GET_PIP_DOWNLOAD_TIMEOUT = 30
+PYQT5_EXCLUDED_VERSION = "5.15.12"
 PACKAGE_REQUIREMENTS = {
+    "PyQt5": f"PyQt5>=5.15.10,!={PYQT5_EXCLUDED_VERSION}",
     "opencc-python-reimplemented": "opencc-python-reimplemented>=0.1.7,<1",
 }

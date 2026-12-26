@@ -15,6 +15,7 @@ from .catalog import (
     GET_PIP_URLS,
     MIN_VERSION,
     PROJECT_ROOT,
+    PYQT5_EXCLUDED_VERSION,
     TARGET_PYTHON,
 )
 from .console import _print_info, _print_kind, _print_stage
@@ -571,6 +572,9 @@ def _pkg_installed(python_exe, pkg, import_checks=()):
     """
     r = _run_pip(python_exe, "show", pkg)
     if not (r is not None and r.returncode == 0):
+        return False
+    # This wheel imports successfully but can crash when QApplication starts.
+    if pkg == "PyQt5" and f"Version: {PYQT5_EXCLUDED_VERSION}" in (r.stdout or "").splitlines():
         return False
 
     checks = [str(item or "").strip() for item in import_checks if str(item or "").strip()]

@@ -11,7 +11,8 @@ opencc-python-reimplemented>=0.1.7,<1
 Pillow>=10.2.0
 playwright>=1.50.0
 pycaw>=20181226
-PyQt5>=5.15.10
+# 5.15.12 can crash in QApplication construction on Windows (0xc0000005).
+PyQt5>=5.15.10,!=5.15.12
 pywin32>=306
 qrcode>=7.4.2
 rarfile>=4.4,<5

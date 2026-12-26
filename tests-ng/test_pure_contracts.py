@@ -62,6 +62,27 @@ class VersionContractTests(unittest.TestCase):
         self.assertEqual(stderr.options, expected)
 
 
+class QtDependencyTests(unittest.TestCase):
+    def test_ci_and_dependency_installer_exclude_the_crashing_pyqt_build(self):
+        from install_deps import catalog
+
+        requirement = catalog.PACKAGE_REQUIREMENTS["PyQt5"]
+        self.assertIn("!=5.15.12", requirement)
+        self.assertIn(requirement, (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines())
+
+    def test_installed_pyqt_5_15_12_is_repaired_even_if_import_succeeds(self):
+        from install_deps import bootstrap
+
+        for version, usable in (("5.15.11", True), ("5.15.12", False)):
+            metadata = subprocess.CompletedProcess([], 0, stdout=f"Name: PyQt5\r\nVersion: {version}\r\n")
+            with (
+                self.subTest(version=version),
+                patch.object(bootstrap, "_run_pip", return_value=metadata),
+                patch.object(bootstrap, "_run", return_value=subprocess.CompletedProcess([], 0)),
+            ):
+                self.assertEqual(bootstrap._pkg_installed("python.exe", "PyQt5", ("PyQt5",)), usable)
+
+
 class ReleasePayloadBoundaryTests(unittest.TestCase):
     """What may enter ``app/`` in an offline package, and what must not."""
 
