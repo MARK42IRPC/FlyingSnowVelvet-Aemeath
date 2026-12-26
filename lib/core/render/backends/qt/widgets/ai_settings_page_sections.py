@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+from PyQt5.QtCore import QEvent, Qt
+from PyQt5.QtGui import QColor, QPainter, QPen, QTextCharFormat, QTextCursor, QTextDocument
 from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -20,6 +22,8 @@ from PyQt5.QtWidgets import (
     QListView,
     QPushButton,
     QSizePolicy,
+    QStyle,
+    QStyleOptionComboBox,
     QVBoxLayout,
     QWidget,
 )
@@ -37,12 +41,66 @@ from lib.core.render.backends.qt.widgets.office_mode_settings import (
     WatermarkComboBox as _WatermarkComboBox,
 )
 from lib.core.render.backends.qt.widgets.workbench_settings_layout import create_settings_form
+from lib.core.render.visuals.workbench_tokens import get_workbench_tokens
 
 
 #: 回复源路由：与 `ai_settings_page` 同源（原页反向导出）。
 _GPU_MODE_CPU = "cpu"
 _GPU_MODE_GPU = "gpu"
 _GPU_MODE_AUTO = "auto"
+
+
+class _ReplyModePartnerLink(QLabel):
+    """Native link interaction with a glyph outline while the link is hovered."""
+
+    def __init__(self, combo: _WatermarkComboBox):
+        super().__init__()
+        self._combo = combo
+        self._link_hovered = False
+        self.linkHovered.connect(self._on_link_hovered)
+        combo.installEventFilter(self)
+
+    def _on_link_hovered(self, url: str) -> None:
+        self._link_hovered = bool(url)
+        self.update()
+
+    def _align_with_option_text(self) -> None:
+        option = QStyleOptionComboBox()
+        self._combo.initStyleOption(option)
+        field = self._combo.style().subControlRect(
+            QStyle.CC_ComboBox, option, QStyle.SC_ComboBoxEditField, self._combo
+        )
+        self.setIndent(max(0, field.left()))
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._align_with_option_text()
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self._combo and event.type() == QEvent.StyleChange:
+            self._align_with_option_text()
+        return super().eventFilter(watched, event)
+
+    def paintEvent(self, event) -> None:
+        if not self._link_hovered:
+            super().paintEvent(event)
+            return
+
+        document = QTextDocument()
+        document.setDocumentMargin(0)
+        document.setDefaultFont(self.font())
+        document.setHtml(self.text())
+        cursor = QTextCursor(document)
+        cursor.select(QTextCursor.Document)
+        outline = QTextCharFormat()
+        outline.setTextOutline(QPen(QColor(Qt.black), 0.65, join=Qt.RoundJoin))
+        cursor.mergeCharFormat(outline)
+        bounds = self.contentsRect().adjusted(self.indent(), 0, 0, 0)
+        document.setTextWidth(bounds.width())
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.TextAntialiasing)
+        painter.translate(bounds.x(), bounds.y() + (bounds.height() - document.size().height()) / 2)
+        document.drawContents(painter)
 
 
 class AISettingsPageSectionsMixin:
@@ -129,6 +187,32 @@ class AISettingsPageSectionsMixin:
         )
         self._set_widget_description(self._open_persona_file_btn, "使用系统默认程序打开当前生效的人格 txt（只含可编辑的人设部分）。")
         self._set_widget_description(self._reset_persona_file_btn, "把用户人设恢复成内置默认，旧文件会先备份成 persona_backup_<时间戳>.txt。")
+
+        partner_link = _ReplyModePartnerLink(self._force_mode)
+        self._reply_mode_partner_link = partner_link
+        partner_link.setObjectName("ReplyModePartnerLink")
+        link_font = interface_section.description_label.font()
+        link_font.setBold(True)
+        partner_link.setFont(link_font)
+        partner_link.setProperty("preserveCustomFont", True)
+        partner_link.setTextFormat(Qt.RichText)
+        partner_link.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        partner_link.setOpenExternalLinks(True)
+        partner_link.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        partner_link.setWordWrap(True)
+        form.addRow("", partner_link)
+        self._refresh_reply_mode_partner_link()
+
+    def _refresh_reply_mode_partner_link(self) -> None:
+        link = getattr(self, "_reply_mode_partner_link", None)
+        if link is None:
+            return
+        pink = get_workbench_tokens()["pink"]
+        link.setText(
+            f'<a href="https://jp.huablog.org/register?aff=XDTi" style="color: {pink}; text-decoration: none;">'
+            "获取便宜好用的API？不妨点我访问合作商中转站"
+            "</a>"
+        )
 
 
     def _build_quick_welfare_section(self, scaffold) -> None:

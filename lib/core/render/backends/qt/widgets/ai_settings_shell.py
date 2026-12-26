@@ -452,6 +452,7 @@ class AISettingsShellMixin:
     def refresh_workbench_theme(self) -> None:
         """重新应用工作台主题到面板自有样式和自定义水印控件。"""
         self._apply_style()
+        self._refresh_reply_mode_partner_link()
         for button in self.findChildren(_ContributionCardButton):
             button._apply_watermark(button.underMouse())
 

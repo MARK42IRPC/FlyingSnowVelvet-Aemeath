@@ -20,7 +20,9 @@ os.environ.setdefault(
 )
 os.environ.setdefault("QT_PLUGIN_PATH", os.path.join(_QT_ROOT, "Qt5", "plugins"))
 
-from PyQt5.QtWidgets import QApplication, QWidget
+from PyQt5.QtCore import QPoint, Qt
+from PyQt5.QtTest import QSignalSpy, QTest
+from PyQt5.QtWidgets import QApplication, QLabel, QStyle, QStyleOptionComboBox, QWidget
 
 from lib.core.render.backends.qt.widgets import ai_settings_page as page_module
 from lib.core.render.backends.qt.widgets.ai_settings_page_sections import (
@@ -28,6 +30,7 @@ from lib.core.render.backends.qt.widgets.ai_settings_page_sections import (
 )
 from lib.core.render.backends.qt.widgets.office_mode_settings import create_field_row_group
 from lib.core.render.backends.qt.widgets.workbench_settings_layout import SettingsPageScaffold
+from lib.core.render.visuals.workbench_tokens import get_workbench_tokens
 
 
 class _InfoHolder:
@@ -90,7 +93,7 @@ class PersonaRowButtonsTests(unittest.TestCase):
         page = QWidget()
         scaffold = SettingsPageScaffold(page, "测试页", "说明")
 
-        class _Holder:
+        class _Holder(AISettingsPageSectionsMixin):
             _set_form_row_description = staticmethod(lambda *args, **kwargs: None)
             _set_widget_description = staticmethod(lambda *args, **kwargs: None)
             _create_field_row_group = staticmethod(create_field_row_group)
@@ -118,6 +121,37 @@ class PersonaRowButtonsTests(unittest.TestCase):
         holder._open_persona_file_btn.click()
         holder._reset_persona_file_btn.click()
         self.assertEqual(holder.calls, ["open", "reset"])
+
+        link = scaffold.content.findChild(QLabel, "ReplyModePartnerLink")
+        self.assertIsNotNone(link)
+        self.assertTrue(link.openExternalLinks())
+        self.assertTrue(link.font().bold())
+        self.assertIn("text-decoration: none", link.text())
+        with patch.dict(page_module.UI, {"workbench_light_theme": False}):
+            holder._refresh_reply_mode_partner_link()
+            self.assertIn(f"color: {get_workbench_tokens('dark')['pink']}", link.text())
+        with patch.dict(page_module.UI, {"workbench_light_theme": True}):
+            holder._refresh_reply_mode_partner_link()
+            self.assertIn(f"color: {get_workbench_tokens('light')['pink']}", link.text())
+        self.assertIn("获取便宜好用的API？不妨点我访问合作商中转站", link.text())
+        page.resize(720, 480)
+        page.show()
+        self.app.processEvents()
+        combo = holder._force_mode
+        option = QStyleOptionComboBox()
+        combo.initStyleOption(option)
+        field = combo.style().subControlRect(QStyle.CC_ComboBox, option, QStyle.SC_ComboBoxEditField, combo)
+        self.assertEqual(link.mapTo(page, QPoint(link.indent(), 0)).x(), combo.mapTo(page, field.topLeft()).x())
+        self.assertGreater(link.mapTo(page, QPoint()).y(), holder._open_persona_file_btn.mapTo(page, QPoint()).y())
+        link.setOpenExternalLinks(False)  # Intercept activation instead of launching the browser.
+        activated = QSignalSpy(link.linkActivated)
+        pos = QPoint(link.indent() + 8, link.height() // 2)
+        normal = link.grab().toImage()
+        QTest.mouseMove(link, pos)
+        self.assertTrue(link._link_hovered)
+        self.assertNotEqual(link.grab().toImage(), normal)
+        QTest.mouseClick(link, Qt.LeftButton, pos=pos)
+        self.assertEqual(list(activated), [["https://jp.huablog.org/register?aff=XDTi"]])
 
         page.deleteLater()
         self.app.processEvents()
