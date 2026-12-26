@@ -181,13 +181,13 @@ static BOOL read_startup_notice_payload(wchar_t *title, size_t title_capacity,
         (const char *)bytes, (int)separator, title, (int)title_capacity) != wide_count) {
         return FALSE;
     }
-    while (separator + 1 < received && bytes[separator + 1] == '\r') {
+    title[wide_count] = L'\0';
+    if (bytes[separator + 1] == '\r') {
         return FALSE;
     }
     wide_count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
         (const char *)bytes + separator + 1, (int)(received - separator - 1), NULL, 0);
     if (wide_count <= 0 || (size_t)wide_count >= body_capacity) {
-        (void)separator_text;
         return FALSE;
     }
     if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
